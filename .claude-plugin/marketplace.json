@@ -1,0 +1,11 @@
+{
+  "name": "session-hud",
+  "owner": { "name": "Phi Vo Nhat" },
+  "plugins": [
+    {
+      "name": "session-hud",
+      "source": "./",
+      "description": "A pane for Claude Code: model, effort, usage limits, tokens, agents, sessions, artifacts and quick actions"
+    }
+  ]
+}

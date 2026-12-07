@@ -1,0 +1,6 @@
+.claude-plugin/types/
+node_modules/
+*.log
+.vscode/
+.idea/
+.DS_Store
