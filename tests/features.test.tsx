@@ -425,3 +425,82 @@ test('off Windows it searches with grep and deletes with rm, under the folder th
   expect(argvs.some(a => a[0] === 'cmd' || a[0] === 'findstr')).toBe(false)
   await ui.unmount()
 })
+
+test('a pinned session is listed first, remembered, and left alone by clean up', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const deleted: string[] = []
+  withTranscripts(on, deleted)
+  const stored: Record<string, unknown> = { pinnedSessions: ['old-id'] }
+  on('store.get', (_$, e) => ({ value: stored[e.key] }))
+  on('store.set', (_$, e) => ((stored[e.key] = e.value), { value: undefined }))
+  await $.session.start({ cwd: 'D:/Tools/proj', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+  await ui.press({ key: 'ses-refresh' })
+
+  // pinned in an earlier session: marked, and counted
+  expect(await ui.find({ type: 'Text', text: /1 pinned/ })).toBeDefined()
+  expect(await ui.find({ key: 'pin:old-id' })).toBeDefined()
+  const order = (await ui.findAll({ type: 'Box' })).map(b => String(b.key)).filter(k => k.startsWith('recent:'))
+  expect(order[0]).toBe('recent:old-id')
+
+  // pinning a claude -p run keeps it out of clean up
+  await ui.press({ key: 'pin:smoke-id' })
+  expect(stored.pinnedSessions).toEqual(['old-id', 'smoke-id'])
+  await ui.press({ key: 'ses-cleanup' })
+  expect(await ui.find({ key: 'ses-pick:smoke-id' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Delete 2 of 3 sessions/ })).toBeDefined()
+  await ui.press({ key: 'ses-cleanup-no' })
+
+  await ui.press({ key: 'pin:smoke-id' })
+  expect(stored.pinnedSessions).toEqual(['old-id'])
+  await ui.press({ key: 'ses-cleanup' })
+  expect(await ui.find({ type: 'Text', text: /Delete 3 of 4 sessions/ })).toBeDefined()
+  expect(deleted).toEqual([])
+  await ui.unmount()
+})
+
+test('stop ends the running turn and a background agent, and the pane settles when Esc stops a turn', async ($, on) => {
+  mock.clock(on)
+  base(on)
+  const aborted: string[] = []
+  const stopped: unknown[] = []
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.abort', (_$, e) => (aborted.push(e.turnId), { value: undefined } as never))
+  on('session.stop', (_$, e) => ({ isTurnRunning: e.isTurnRunning }))
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'bg1' }))
+  on('tool.call', { tool: 'TaskStop' }, (_$, e) => (stopped.push((e as { task_id?: string }).task_id), { result: 'stopped' as never, text: 'stopped' }))
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+
+  // nothing runs: no stop button
+  expect(await ui.find({ key: 'stop-turn' })).toBeUndefined()
+  await $.prompt.submit({ text: 'go', wait: false, origin: { kind: 'composer' } } as never)
+  await $.turn.start({ text: 'go', turnId: 't9' })
+  await ui.press({ key: 'stop-turn' })
+  expect(aborted).toEqual(['t9'])
+  expect(await ui.find({ type: 'Text', text: /Stopped the running turn/ })).toBeDefined()
+  expect(await ui.find({ key: 'stop-turn' })).toBeUndefined()
+
+  // Esc or Ctrl+C: the pane stops moving at once
+  await $.prompt.submit({ text: 'again', wait: false, origin: { kind: 'composer' } } as never)
+  expect(await ui.find({ key: 'stop-turn' })).toBeDefined()
+  await $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' })
+  expect(await ui.find({ key: 'stop-turn' })).toBeUndefined()
+
+  // a background agent has its own stop
+  agentsNow = [{ id: 'bg1', type: 'Explore', description: 'Scan the repo', status: 'running' }]
+  await $.agent.spawn({
+    tool_use_id: 'tu1',
+    prompt: 'scan',
+    description: 'Scan the repo',
+    subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: 'claude-opus-5-5',
+    background: true,
+    fork: false,
+  })
+  await ui.press({ key: 'agent-stop:bg1' })
+  expect(stopped).toEqual(['bg1'])
+  expect(await ui.find({ type: 'Text', text: /Stopped Explore: Scan the repo/ })).toBeDefined()
+  await ui.unmount()
+})

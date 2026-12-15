@@ -190,13 +190,15 @@ export type CleanupCandidate = { session: RecentSession; reason: CleanupReason; 
  * - `empty`: no prompt and no answer (picked)
  * - `claude -p`: a headless run of up to 3 prompts, a smoke test or a scheduled job (picked)
  * - `one prompt`: a session typed by hand with one prompt, untouched for 3 days (offered, not picked)
+ * A pinned session is never offered.
  */
 export const findCleanup = (
   recent: RecentSession[],
   live: LiveSession[],
   now: number,
+  pinned: readonly string[] = [],
 ): CleanupCandidate[] => {
-  const keep = new Set(live.map(l => l.sessionId))
+  const keep = new Set([...live.map(l => l.sessionId), ...pinned])
   return recent.flatMap((r): CleanupCandidate[] => {
     if (keep.has(r.id) || r.titleSource === 'custom') return []
     if (r.isEmpty === true && r.sizeBytes <= EMPTY_MAX_BYTES) return [{ session: r, reason: 'empty', isPicked: true }]
@@ -215,9 +217,10 @@ const LEFTOVER_DIRS = ['file-history', 'session-env', 'security', 'todos']
  * elsewhere: its folder of subagent and tool-result files beside the transcript, and the
  * entries named by its id in file-history, session-env, security and todos. Returns how
  * many transcripts went. Ids are checked against the folder's own listing and every path is
- * built from a listing entry holding the id, so nothing else can be named.
+ * built from a listing entry holding the id, so nothing else can be named. An id in `keep`
+ * (a pinned session) is skipped.
  */
-export async function deleteSessions($: EngineInterface, root: string, ids: string[]): Promise<number> {
+export async function deleteSessions($: EngineInterface, root: string, ids: string[], keep: readonly string[] = []): Promise<number> {
   const dir = await projectDir($, root)
   const base = await claudeDir($)
   const listing = await $.fs.list(dir).catch(() => [])
@@ -229,7 +232,7 @@ export async function deleteSessions($: EngineInterface, root: string, ids: stri
   let gone = 0
   for (const id of ids) {
     const name = `${id}.jsonl`
-    if (!/^[\w-]{8,}$/.test(id) || !files.has(name)) continue
+    if (!/^[\w-]{8,}$/.test(id) || !files.has(name) || keep.includes(id)) continue
     const path = `${dir}/${name}`
     cache.delete(path)
     if (!(await removeFile($, path))) continue

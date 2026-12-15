@@ -109,6 +109,8 @@ export type Sessions = {
   query?: string
   /** Which recorded sessions show: `all`, `typed` (interactive) or `headless` (claude -p); mirrored to $.store. */
   kind?: string
+  /** Ids of the pinned sessions: listed first, never offered for clean up; mirrored to $.store. */
+  pinned?: string[]
 }
 
 /** What Claude is doing now, for the pane's motion. */

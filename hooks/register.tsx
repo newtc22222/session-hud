@@ -594,6 +594,23 @@ const loadKind = async ($: EngineInterface) => {
   if (typeof saved === 'string' && KINDS.some(k => k.key === saved)) await updateSessions($, s => ({ ...s, kind: saved }))
 }
 
+// ── pinned sessions: listed first, and clean up leaves them alone ──
+const PIN_KEY = 'pinnedSessions'
+
+const loadPinned = async ($: EngineInterface) => {
+  const saved = await $.store.get(PIN_KEY).catch(() => undefined)
+  if (Array.isArray(saved)) await updateSessions($, s => ({ ...s, pinned: saved.filter((v): v is string => typeof v === 'string') }))
+}
+
+const togglePin = async ($: EngineInterface, id: string) => {
+  await updateSessions($, s => {
+    const pinned = s.pinned ?? []
+    return { ...s, pinned: pinned.includes(id) ? pinned.filter(p => p !== id) : [...pinned, id] }
+  })
+  const now = (await read($, sessions)).pinned ?? []
+  await $.store.set(PIN_KEY, now).catch(() => undefined)
+}
+
 const messageSession = async ($: EngineInterface, to: LiveSession, text: string) => {
   if (!text.trim()) return
   const r = await $.session.send({ to: { sessionId: to.sessionId }, text })
@@ -625,6 +642,37 @@ const stopWorking = async ($: EngineInterface) => {
   ticker?.cancel()
   ticker = undefined
   await update($, activity, a => ({ ...EMPTY_ACTIVITY, ...a, isBusy: false, since: undefined, lastTool: undefined }))
+}
+
+// ── stop: end the running turn, or a background agent ──
+/** The id of the main conversation's running turn, from its `turn.start`. */
+let runningTurn: string | undefined
+
+const stopTurn = async ($: EngineInterface) => {
+  const id = runningTurn
+  if (id === undefined) {
+    await stopWorking($)
+    return say($, 'Nothing is running to stop')
+  }
+  runningTurn = undefined
+  try {
+    await $.turn.abort({ turnId: id })
+    await stopWorking($)
+    await say($, 'Stopped the running turn')
+  } catch (err) {
+    await say($, `Could not stop the turn: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+const stopAgent = async ($: EngineInterface, a: AgentRow) => {
+  try {
+    const r = await $.tool.call({ tool: 'TaskStop', task_id: a.id })
+    if (r.deny !== undefined || r.isError) throw new Error(r.deny ?? (textOf(r).slice(0, 120) || 'refused'))
+    await syncAgents($)
+    await say($, `Stopped ${a.type}: ${a.description}`)
+  } catch (err) {
+    await say($, `Could not stop ${a.type}: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 const tick = async ($: EngineInterface) => {
@@ -704,7 +752,7 @@ const askCleanup = async ($: EngineInterface) => {
   await refreshSessions($)
   const ses = { ...EMPTY_SESSIONS, ...(await read($, sessions)) }
   const [thisId, now] = await Promise.all([$.session.id(), $.clock.now()])
-  const found = findCleanup(ses.recent, ses.live, now).filter(f => f.session.id !== thisId)
+  const found = findCleanup(ses.recent, ses.live, now, ses.pinned ?? []).filter(f => f.session.id !== thisId)
   if (found.length === 0) {
     await updateCleanup($, () => EMPTY_CLEANUP)
     return say($, 'Nothing to clean up: no empty sessions or short claude -p runs')
@@ -730,7 +778,8 @@ const runCleanup = async ($: EngineInterface) => {
   if (ids.length === 0) return say($, 'Nothing ticked to delete')
   await updateCleanup($, x => ({ ...x, isRunning: true }))
   const root = await $.session.root()
-  const gone = await deleteSessions($, root, ids)
+  const pinned = { ...EMPTY_SESSIONS, ...(await read($, sessions)) }.pinned ?? []
+  const gone = await deleteSessions($, root, ids, pinned)
   await updateCleanup($, () => EMPTY_CLEANUP)
   await refreshSessions($)
   await say($, gone === ids.length ? `Deleted ${gone} session${gone === 1 ? '' : 's'}` : `Deleted ${gone} of ${ids.length} sessions`)
@@ -747,6 +796,7 @@ export const register: Register = on => {
     await loadFolded($)
     await loadTheme($)
     await loadKind($)
+    await loadPinned($)
     await restoreUsage($)
     // a reload starts the module over with the pane still up: pick the polling back up
     const isUp = await $.ui
@@ -905,9 +955,23 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // The main conversation's turn id, for the stop button.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) runningTurn = e.turnId
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // The person pressed Esc or Ctrl+C: the pane stops moving at once.
+  on('session.stop', async ($, e, next) => {
+    runningTurn = undefined
+    await stopWorking($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId === undefined) {
+      runningTurn = undefined
       await stopWorking($)
       await updateMain($, m => ({
         ...m,
@@ -1245,9 +1309,13 @@ export const register: Register = on => {
       const markColor: Color = isBad ? P.bad : isDone ? P.good : P.pulse
       const pad = '  '.repeat(depth)
       const ae = effortOf(a.effort)
+      // only a background agent is a task of its own; a foreground one ends with the turn (stop above)
+      const canStop = a.background && !isDone
 
       return (
         <Box key={a.id} flexDirection="column" marginBottom={1}>
+          <Box columnGap={1}>
+          <Box flexGrow={1} flexShrink={1}>
           <Text wrap="truncate-end">
             {pad}
             <Text color={markColor} inverse={isLit} bold={isLit}>{isLit ? ` ${mark} ` : `${mark} `}</Text>
@@ -1258,6 +1326,9 @@ export const register: Register = on => {
             <Text dimColor={isDone && !isLit}>{a.description}</Text>
             {isLit && <Text color={isBad ? P.bad : P.good} bold>{isBad ? `  ${a.status}` : '  done'}</Text>}
           </Text>
+          </Box>
+          {canStop && <Button key={`agent-stop:${a.id}`} label="stop" dimColor onPress={() => void stopAgent($, a)} />}
+          </Box>
           <Text wrap="truncate-end">
             {pad}
             {'    '}
@@ -1396,12 +1467,14 @@ export const register: Register = on => {
     const statusColor = (status: string): Color =>
       status === 'busy' ? P.warn : status === 'idle' ? P.good : status === 'waiting' ? 'permission' : 'inactive'
 
+    const pins = new Set(ses.pinned ?? [])
     const liveLine = (l: LiveSession) => (
       <Box key={`live:${l.sessionId}`} flexDirection="column">
         <Box columnGap={1}>
           <Box flexGrow={1} flexShrink={1}>
             <Text wrap="truncate-end">
               <Text color={statusColor(l.status)}>{l.status === 'busy' ? spin : '●'} </Text>
+              {pins.has(l.sessionId) && <Text color={P.warn}>★ </Text>}
               <Text color={sessionColor(l.color) ?? (l.isThis ? 'claude' : 'ide')} bold>{l.name}</Text>
               {l.isThis && <Text color="claude"> this</Text>}
               <Text color={statusColor(l.status)}>{`  ${l.status}`}</Text>
@@ -1412,6 +1485,12 @@ export const register: Register = on => {
           <Box width={8} flexShrink={0}>
             <Text color={C.time}>{dur(now - l.startedAt)}</Text>
           </Box>
+          <Button
+            key={`pin:${l.sessionId}`}
+            label={pins.has(l.sessionId) ? 'unpin' : 'pin'}
+            dimColor={!pins.has(l.sessionId)}
+            onPress={() => void togglePin($, l.sessionId)}
+          />
           {!l.isThis && Input && (
             <Button
               key={`msg:${l.sessionId}`}
@@ -1444,6 +1523,7 @@ export const register: Register = on => {
         <Box key={`recent:${r.id}`} columnGap={1}>
           <Box flexGrow={1} flexShrink={1}>
             <Text wrap="truncate-end">
+              {pins.has(r.id) && <Text color={P.warn}>★ </Text>}
               <Text color={sessionColor(r.color) ?? (isThis ? 'claude' : isLive ? 'success' : 'subtle')}>{isThis ? '◆ ' : isLive ? '● ' : '◇ '}</Text>
               <Text
                 bold={r.titleSource === 'custom'}
@@ -1474,6 +1554,12 @@ export const register: Register = on => {
               <Text> </Text>
             )}
           </Box>
+          <Button
+            key={`pin:${r.id}`}
+            label={pins.has(r.id) ? 'unpin' : 'pin'}
+            dimColor={!pins.has(r.id)}
+            onPress={() => void togglePin($, r.id)}
+          />
           {isThis ? (
             <Box width={8} flexShrink={0}>
               <Text> </Text>
@@ -1489,9 +1575,12 @@ export const register: Register = on => {
     const kind = ses.kind ?? 'all'
     const isFiltering = query.trim() !== '' || kind !== 'all'
     const kindCount = (k: string) => ses.recent.filter(r => isKind(k, r)).length
-    const liveShown = ses.live.filter(l => matches(query, l.name, l.sessionId, l.cwd))
-    const filtered = ses.recent.filter(r => isKind(kind, r) && matches(query, r.title, r.id, ...r.models))
-    const shown = ses.isShowingAll ? filtered : filtered.slice(0, RECENT_FIRST)
+    const pinFirst = <T,>(id: (x: T) => string) => (a: T, b: T) => Number(pins.has(id(b))) - Number(pins.has(id(a)))
+    const liveShown = ses.live.filter(l => matches(query, l.name, l.sessionId, l.cwd)).sort(pinFirst(l => l.sessionId))
+    const filtered = ses.recent.filter(r => isKind(kind, r) && matches(query, r.title, r.id, ...r.models)).sort(pinFirst(r => r.id))
+    // pinned sessions always show; the first RECENT_FIRST others follow
+    const unpinned = filtered.filter(r => !pins.has(r.id))
+    const shown = ses.isShowingAll ? filtered : [...filtered.filter(r => pins.has(r.id)), ...unpinned.slice(0, RECENT_FIRST)]
     const projectCost = ses.recent.reduce((s, r) => s + (r.costUsd ?? 0), 0)
     const sessionsBody: RenderChildren[] = [
       <Box key="ses-head" columnGap={2}>
@@ -1593,12 +1682,13 @@ export const register: Register = on => {
           <Text color="ide">recent</Text>
           <Text dimColor>{`  in ${ses.project || 'this folder'}`}</Text>
           {projectCost > 0 && <Text color={C.cost}>{`  $${projectCost.toFixed(2)} total`}</Text>}
+          {pins.size > 0 && <Text color={P.warn}>{`  ★ ${pins.size} pinned`}</Text>}
           {isFiltering && <Text color={P.heads.sessions}>{`  ${filtered.length} of ${ses.recent.length} match`}</Text>}
         </Text>
         {ses.fetchedAt !== undefined && ses.recent.length === 0 && <Text dimColor>  no sessions recorded</Text>}
         {ses.recent.length > 0 && filtered.length === 0 && <Text dimColor>  no session matches the filter</Text>}
         {shown.map(recentLine)}
-        {filtered.length > RECENT_FIRST && (
+        {unpinned.length > RECENT_FIRST && (
           <Box marginTop={1}>
             <Button
               key="ses-all"
@@ -1614,7 +1704,7 @@ export const register: Register = on => {
     // ── Summary strip: what Claude is doing, and the figures that matter, pinned while scrolled ──
     type Seg = { text: string; color?: Color; bold?: boolean; dim?: boolean }
     const stripWidth = Math.max(10, cols - 2)
-    const line = (key: string, segs: Seg[]) => {
+    const line = (key: string, segs: Seg[], width = stripWidth) => {
       const used = segs.reduce((n, g) => n + [...g.text].length, 0)
       return (
         <Text key={key} wrap="truncate-end">
@@ -1624,7 +1714,7 @@ export const register: Register = on => {
             </Text>
           ))}
           {/* trailing blanks paint over what the pinned copy covers */}
-          <Text>{' '.repeat(Math.max(0, stripWidth - used))}</Text>
+          <Text>{' '.repeat(Math.max(0, width - used))}</Text>
         </Text>
       )
     }
@@ -1672,6 +1762,18 @@ export const register: Register = on => {
       ...(running > 0 ? [gap, { text: `${spin} ${running} agent${running === 1 ? '' : 's'}`, color: P.pulse }] : []),
     ]
     const strip = (key: string) => [line(`${key}-act`, activityLine), line(`${key}-fig`, figuresLine)]
+    // the pane's own copy: while Claude works, a stop button sits at the end of the first row
+    const topStrip = [
+      act.isBusy ? (
+        <Box key="top-act" columnGap={1}>
+          {line('top-act-text', activityLine, stripWidth - 8)}
+          <Button key="stop-turn" label="stop" onPress={() => void stopTurn($)} />
+        </Box>
+      ) : (
+        line('top-act', activityLine)
+      ),
+      line('top-fig', figuresLine),
+    ]
     const offset = e.props.scroll?.offset ?? 0
     drawnOffset = offset
     // scrolled past the strip: a copy rides at the window's top row
@@ -1793,7 +1895,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap={1} paddingX={1} paddingTop={1}>
         <Box key="strip" flexDirection="column">
-          {strip('top')}
+          {topStrip}
         </Box>
         {section('actions', 'Quick actions', P.heads.actions!, actionsBody)}
         {section('limits', 'Usage', P.heads.limits!, limitsBody, undefined, usageSummary)}
