@@ -172,22 +172,19 @@ export const paletteOf = (name: string | undefined): Palette => PALETTES[name ??
 export const MODEL_LEVELS = ['haiku', 'sonnet', 'opus', 'fable'] as const
 export type Family = (typeof MODEL_LEVELS)[number]
 
-/** What an alias (`opus`) stands for now, for the button label. */
-const ALIAS_VERSION: Record<Family, string> = { haiku: '5.5', sonnet: '5.5', opus: '5.5', fable: '5.1' }
-
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 export const familyOf = (model: string): Family | undefined => MODEL_LEVELS.find(f => model.toLowerCase().includes(f))
 
-/** `claude-opus-5-5[1m]` → `Opus-5.5`; `opus` → `Opus-5.5`; unknown ids come back as they are. */
+/** `claude-opus-5-5[1m]` → `Opus-5.5`; `opus` → `Opus` (an alias names no version); unknown ids come back as they are. */
 export const fullName = (model: string): string => {
   const id = model.replace(/^claude-/, '').replace(/-\d{8}$/, '').replace(/\[.*\]$/, '')
-  const modern = /^([a-z]+)-(\d+)-(\d+)$/.exec(id)
-  if (modern) return `${cap(modern[1]!)}-${modern[2]}.${modern[3]}`
+  const modern = /^([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id)
+  if (modern) return `${cap(modern[1]!)}-${modern[2]}${modern[3] ? `.${modern[3]}` : ''}`
   const legacy = /^(\d+)-(\d+)-([a-z]+)$/.exec(id)
   if (legacy) return `${cap(legacy[3]!)}-${legacy[1]}.${legacy[2]}`
   const family = familyOf(id)
-  if (family && id === family) return `${cap(family)}-${ALIAS_VERSION[family]}`
+  if (family && id === family) return cap(family)
   return id || model
 }
 
@@ -198,6 +195,37 @@ export const byLevel = (a: string, b: string): number => {
     return f === undefined ? MODEL_LEVELS.length : MODEL_LEVELS.indexOf(f)
   }
   return rank(a) - rank(b) || a.localeCompare(b)
+}
+
+/** `/model` menu entries that pick a model for you rather than name one. */
+const META_CHOICES = new Set(['default', 'best', 'opusplan'])
+const LONG_CONTEXT = '[1m]'
+
+export const baseModel = (model: string): string => model.replace(LONG_CONTEXT, '')
+
+/** The models among the Model row's options, lowest level first; a [1m] variant only where its base is not offered. */
+export const modelChoices = (options: readonly string[]): string[] =>
+  options
+    .filter(o => !META_CHOICES.has(baseModel(o)) && (!o.endsWith(LONG_CONTEXT) || !options.includes(baseModel(o))))
+    .sort(byLevel)
+
+/** A button's label: `id` is what the alias `option` stands for, where that is known. */
+export const choiceName = (option: string, id: string | undefined): string =>
+  fullName(id ?? baseModel(option)) + (option.endsWith(LONG_CONTEXT) ? ' 1M' : '')
+
+/**
+ * Model ids from `seen` worth a button of their own: one per version, the two newest of
+ * each family, without those a button labelled in `shown` already stands for. `keep`
+ * (the id the setting holds) stays however old it is.
+ */
+export const otherVersions = (seen: readonly string[], shown: readonly string[], keep?: string): string[] => {
+  const byName = new Map<string, string>()
+  for (const id of seen.map(baseModel).sort((a, b) => a.length - b.length)) {
+    const name = fullName(id)
+    if (id.startsWith('claude-') && familyOf(id) && !shown.includes(name) && !byName.has(name)) byName.set(name, id)
+  }
+  const ids = [...byName.values()].sort(byLevel)
+  return ids.filter(id => id === keep || ids.filter(o => familyOf(o) === familyOf(id)).indexOf(id) >= ids.filter(o => familyOf(o) === familyOf(id)).length - 2)
 }
 
 // ── the working animation ──

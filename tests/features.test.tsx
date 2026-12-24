@@ -37,28 +37,130 @@ const NOW = Date.parse('2026-11-16T12:00:00')
 let agentsNow: object[] = []
 let usageNow: object = { startedAt: 0, context: { window: 200000 }, rateLimits: [] }
 
-const base = (on: On) => {
+const base = (on: On, config: { options?: string[]; env?: Record<string, string> } = {}) => {
   usageNow = { startedAt: 0, context: { window: 200000 }, rateLimits: [] }
   agentsNow = []
   on('session.usage', () => ({ value: usageNow as never }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.id', () => ({ value: 'this-id' }))
   on('session.root', () => ({ value: 'D:/Tools/proj' }))
-  on('config.list', () => ({ value: [MODEL_ROW] }))
-  on('env.get', () => ({ value: HOME }))
+  on('config.list', () => ({ value: [{ ...MODEL_ROW, options: config.options ?? MODEL_ROW.options }] }))
+  on('env.get', (_$, e) => ({ value: config.env ? config.env[e.name] : e.name.startsWith('ANTHROPIC_') ? undefined : HOME }))
   on('session.measure', (_$, e) => ({ changed: [...e.changed] }))
   on('command.register', () => ({ value: undefined }) as never)
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('agent.list', () => ({ value: agentsNow as never }))
 }
 
+const labels = async (ui: { findAll: (q: { type: 'Button' }) => Promise<{ key?: unknown; props: Record<string, unknown> }[]> }) =>
+  (await ui.findAll({ type: 'Button' })).filter(b => /^(Haiku|Sonnet|Opus|Fable|Mythos)\b/i.test(String(b.props.label))).map(b => String(b.props.label))
+
+test('offers every model the configuration lists, versions as the session resolved them', async ($, on) => {
+  mock.clock(on)
+  const stored: Record<string, unknown> = {}
+  on('store.get', (_$, e) => ({ value: stored[e.key] }) as never)
+  on('store.set', (_$, e) => ((stored[e.key] = e.value), { value: undefined }) as never)
+  base(on, {
+    options: ['default', 'best', 'opusplan', 'mythos', 'opus', 'sonnet', 'sonnet[1m]', 'haiku', 'fable[1m]', 'claude-opus-4-6'],
+    env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-4-5-20251001' },
+  })
+  await $.session.start({ cwd: 'D:/Tools/proj' } as never)
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+  // opus was the setting at start, so its version is known; sonnet's is not yet
+  expect(await labels(ui)).toEqual(['Haiku-4.5', 'Sonnet', 'Opus-4.6', 'Opus-5.5', 'Fable 1M', 'mythos'])
+  await ui.unmount()
+})
+
+test('offers other versions found in settings, and switches to one with /model', async ($, on) => {
+  mock.clock(on)
+  const asked: string[] = []
+  base(on)
+  on('settings.read', () => ({
+    value: {
+      modelSettings: { 'claude-opus-5-5': {}, 'claude-sonnet-5': {}, 'claude-sonnet-5-5[1m]': {} },
+      availableModels: ['opus', 'claude-opus-4-6', 'claude-opus-4-1', 'claude-opus-5-5-20260101'],
+    },
+  }) as never)
+  on('command.run', { command: 'model' }, (_$, e) => (asked.push(e.args), { text: `Set model to ${e.args}` }))
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+  const other = (await ui.findAll({ type: 'Button' })).filter(b => String(b.key).startsWith('version:'))
+  expect(other.map(b => String(b.props.label))).toEqual(['Sonnet-5', 'Sonnet-5.5', 'Opus-4.6', 'Opus-5.5'])
+  await ui.press({ key: 'version:claude-opus-5-5' })
+  expect(asked).toEqual(['claude-opus-5-5'])
+  await ui.unmount()
+})
+
+const checking = (on: On) => {
+  const state = { asked: [] as string[], version: '2.1.358', isOffline: false, stored: {} as Record<string, unknown> }
+  on('store.get', (_$, e) => ({ value: state.stored[e.key] }) as never)
+  on('store.set', (_$, e) => ((state.stored[e.key] = e.value), { value: undefined }) as never)
+  base(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('session.version', () => ({ value: { version: state.version } }) as never)
+  const latest: Record<string, string> = { haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6', fable: 'claude-fable-5-2' }
+  on('model.complete', (_$, e) => {
+    state.asked.push(e.model)
+    return { value: state.isOffline ? { isAnswered: false, reason: 'api-error', status: null, usage: {} } : { isAnswered: true, text: 'ok', model: latest[e.model], usage: {} } } as never
+  })
+  return state
+}
+const HUD = { command: 'hud', args: '', origin: { kind: 'composer' }, presentation: { isVerbose: false } } as never
+const ALL = ['fable', 'haiku', 'opus', 'sonnet']
+const NEWEST = ['Haiku-5.5', 'Sonnet-5.6', 'Opus-5.6', 'Fable-5.2']
+
+test('opening the pane asks each alias which model it is: once a day, and again after an update', async ($, on) => {
+  const clock = mock.clock(on)
+  const state = checking(on)
+  await $.command.run(HUD)
+  await clock.settle()
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+  expect(await labels(ui)).toEqual(NEWEST)
+  expect(await ui.find({ type: 'Text', text: /checked/ })).toBeDefined()
+  await $.command.run(HUD)
+  await clock.settle()
+  expect([...state.asked].sort()).toEqual(ALL)
+  state.version = '2.1.400'
+  await $.command.run(HUD)
+  await clock.settle()
+  expect(state.asked.length).toBe(8)
+  await ui.unmount()
+})
+
+test('a check no alias answers is tried again at the next open', async ($, on) => {
+  const clock = mock.clock(on)
+  const state = checking(on)
+  state.isOffline = true
+  await $.command.run(HUD)
+  await clock.settle()
+  state.isOffline = false
+  await $.command.run(HUD)
+  await clock.settle()
+  expect(state.asked.length).toBe(8)
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+  expect(await labels(ui)).toEqual(NEWEST)
+  await ui.unmount()
+})
+
+test('the automatic check can be switched off, and refresh still asks', async ($, on) => {
+  const clock = mock.clock(on)
+  const state = checking(on)
+  const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
+  await ui.press({ key: 'models-auto' })
+  await $.command.run(HUD)
+  await clock.settle()
+  expect(state.asked).toEqual([])
+  await ui.press({ key: 'models-refresh' })
+  await clock.settle()
+  expect([...state.asked].sort()).toEqual(ALL)
+  expect(await labels(ui)).toEqual(NEWEST)
+  await ui.unmount()
+})
+
 test('model buttons carry the full name, lowest level first', async ($, on) => {
   mock.clock(on)
   base(on)
   const ui = await $.ui.mount({ plugin: 'session-hud', surface: 'terminal', ...PANE })
-  const buttons = await ui.findAll({ type: 'Button' })
-  const names = buttons.map(b => String(b.props.label)).filter(l => /-\d\.\d$/.test(l))
-  expect(names).toEqual(['Haiku-5.5', 'Sonnet-5.5', 'Opus-5.5', 'Fable-5.1'])
+  expect(await labels(ui)).toEqual(['Haiku', 'Sonnet', 'Opus', 'Fable'])
   expect(await ui.find({ key: 'model:default' })).toBeUndefined()
   await ui.unmount()
 })

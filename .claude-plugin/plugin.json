@@ -1,6 +1,6 @@
 {
   "name": "session-hud",
-  "version": "0.8.0",
+  "version": "0.12.0",
   "description": "A Claude Code pane (/hud) showing the model, effort, usage limits, tokens, cost, subagents and workflows of the session, plus sessions, artifacts and quick actions",
   "types": "./types/index.d.ts",
   "author": {

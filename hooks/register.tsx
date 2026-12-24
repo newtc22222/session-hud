@@ -5,8 +5,8 @@ import type { Activity, AgentRow, ArtifactRef, Artifacts, Calendar, Cleanup, Eas
 import { openUrl } from './platform'
 import { deleteSessions, findCleanup, readLive, readRecent } from './sessions'
 import type { ReadMode } from './sessions'
-import { MODEL_LEVELS, PALETTES, SPINNER, THEME_NAMES, byLevel, familyOf, fullName, paletteOf, sweep } from './themes'
-import type { Palette } from './themes'
+import { PALETTES, SPINNER, THEME_NAMES, baseModel, choiceName, familyOf, fullName, modelChoices, otherVersions, paletteOf, sweep } from './themes'
+import type { Family, Palette } from './themes'
 
 const PANE = 'session-hud'
 const TITLE = 'Session HUD'
@@ -50,8 +50,6 @@ const showDone = atom({ plugin: 'session-hud', key: 'showDone' } as const, false
 const nudge = atom({ plugin: 'session-hud', key: 'nudge' } as const, 0)
 
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-/** The models the Pro plan includes; the menu's aliases (default, best, opusplan) and [1m] variants are left out. */
-const PLAN_MODELS = new Set<string>(MODEL_LEVELS)
 const ARTIFACT_URL = /https:\/\/claude\.ai\/(?:code\/)?artifact\/[\w-]+/
 /** The MCP server that replaces the built-in Artifact tools in some sessions. */
 const ARTIFACTS_SERVER = 'claude-artifacts'
@@ -305,8 +303,106 @@ const reviewArtifact = async ($: EngineInterface, a: ArtifactRef) => {
   await say($, `Asked Claude to review "${a.title}"`)
 }
 
+// ── models: what each alias in the configuration stands for ──
+const ALIASES_KEY = 'aliases'
+
+const loadAliases = async ($: EngineInterface): Promise<Record<string, string>> => {
+  const saved = await $.store.get(ALIASES_KEY).catch(() => undefined)
+  return saved && typeof saved === 'object' ? (saved as Record<string, string>) : {}
+}
+
+/** The Model setting is an alias (`opus`) and the session says which model that is: remember it. */
+const learnAlias = async ($: EngineInterface) => {
+  const [rows, id] = await Promise.all([$.config.list(), $.session.model()])
+  const value = rows.find(r => r.key === 'model')?.value
+  if (typeof value !== 'string') return
+  const alias = baseModel(value)
+  const resolved = baseModel(id ?? '')
+  if (alias !== familyOf(alias) || alias !== familyOf(resolved) || resolved === alias) return
+  const known = await loadAliases($)
+  if (known[alias] !== resolved) await $.store.set(ALIASES_KEY, { ...known, [alias]: resolved })
+}
+
+const CHECK_KEY = 'aliasCheck'
+const AUTO_KEY = 'aliasAutoCheck'
+const CHECK_EVERY = 86_400_000
+let isChecking = false
+
+type AliasCheck = { at: number; version: string }
+
+const lastCheck = async ($: EngineInterface): Promise<AliasCheck | undefined> => {
+  const saved = (await $.store.get(CHECK_KEY).catch(() => undefined)) as AliasCheck | undefined
+  return typeof saved?.at === 'number' ? saved : undefined
+}
+
+const isAutoCheck = async ($: EngineInterface) => (await $.store.get(AUTO_KEY).catch(() => undefined)) !== false
+
+const toggleAutoCheck = async ($: EngineInterface) => {
+  await $.store.set(AUTO_KEY, !(await isAutoCheck($)))
+  await update($, nudge, n => n + 1)
+}
+
+/**
+ * Asks each alias the Model row offers for a tiny reply: the result names the model it
+ * resolved to, so the newest ones show without any setting. These are real requests, so
+ * unless `isForced` it runs once a day or after a Claude Code update, and not when switched off.
+ * Only a check some alias answered counts as done.
+ */
+const refreshAliases = async ($: EngineInterface, isForced = false) => {
+  if (isChecking) return
+  isChecking = true
+  try {
+    const now = await $.clock.now()
+    const version = await $.session.version().then(v => v.version).catch(() => '')
+    if (!isForced) {
+      if (!(await isAutoCheck($))) return
+      const last = await lastCheck($)
+      if (last && last.version === version && now - last.at < CHECK_EVERY) return
+    }
+    const row = (await $.config.list()).find(r => r.key === 'model')
+    const offered = modelChoices(row?.options ?? []).map(baseModel).filter(o => o === familyOf(o))
+    const found = await Promise.all(
+      offered.map(async alias => {
+        const r = await $.model.complete({ model: alias, prompt: 'Reply with: ok', maxTokens: 64, effort: 'low' }).catch(() => undefined)
+        return r?.isAnswered && r.model ? { [alias]: baseModel(r.model) } : undefined
+      }),
+    )
+    const answered = found.filter(f => f !== undefined)
+    if (answered.length === 0) {
+      if (isForced) await say($, 'No model alias answered: versions not updated')
+      return
+    }
+    await $.store.set(ALIASES_KEY, Object.assign(await loadAliases($), ...answered))
+    await $.store.set(CHECK_KEY, { at: now, version })
+    if (isForced) await say($, `Model versions updated (${answered.length} of ${offered.length})`)
+    await update($, nudge, n => n + 1)
+  } finally {
+    isChecking = false
+  }
+}
+
+/** Alias → model id: what was seen, under what the environment pins. */
+const aliasIds = async ($: EngineInterface): Promise<Record<string, string>> => {
+  const pinned: Record<Family, string | undefined> = {
+    haiku: await $.env.get('ANTHROPIC_DEFAULT_HAIKU_MODEL').catch(() => undefined),
+    sonnet: await $.env.get('ANTHROPIC_DEFAULT_SONNET_MODEL').catch(() => undefined),
+    opus: await $.env.get('ANTHROPIC_DEFAULT_OPUS_MODEL').catch(() => undefined),
+    fable: await $.env.get('ANTHROPIC_DEFAULT_FABLE_MODEL').catch(() => undefined),
+  }
+  const set = Object.fromEntries(Object.entries(pinned).filter(([, id]) => id))
+  return { ...(await loadAliases($)), ...(set as Record<string, string>) }
+}
+
+/** A full id the Model row does not list: `/model` takes it, and answers for itself. */
+const setVersion = async ($: EngineInterface, id: string) => {
+  const r = await $.command.run({ command: 'model', args: id })
+  await syncConfig($)
+  await say($, ('text' in r && typeof r.text === 'string' && r.text) || `Model → ${id}`)
+}
+
 const setModel = async ($: EngineInterface, model: string) => {
   const r = await $.config.set({ key: 'model', value: model })
+  if (r.deny === undefined) await syncConfig($)
   await say($, r.deny !== undefined ? `Model not changed: ${r.deny}` : `Model → ${model} (from the next request)`)
 }
 
@@ -323,6 +419,7 @@ const setEffort = async ($: EngineInterface, level: string) => {
 const syncConfig = async ($: EngineInterface) => {
   const [model, settings] = await Promise.all([$.session.model(), $.settings.read().catch(() => ({}))])
   const level = (settings as Record<string, unknown>).effortLevel
+  await learnAlias($).catch(() => {})
   await updateMain($, m => ({
     ...m,
     model: model || m.model,
@@ -793,6 +890,7 @@ export const register: Register = on => {
     })
     const model = await $.session.model()
     await updateMain($, m => (m.model ? m : { ...m, model }))
+    await learnAlias($).catch(() => {})
     await loadFolded($)
     await loadTheme($)
     await loadKind($)
@@ -812,6 +910,7 @@ export const register: Register = on => {
     const { isPlaced } = await $.ui.open({ id: PANE, title: TITLE })
     void refreshCloud($)
     void refreshSessions($)
+    void refreshAliases($).catch(() => {})
     startPolling($)
 
     return {
@@ -997,7 +1096,23 @@ export const register: Register = on => {
     const ses: Sessions = { ...EMPTY_SESSIONS, ...(await read($, sessions)) }
     const modelRow = (await $.config.list()).find(r => r.key === 'model')
     const modelChoice = typeof modelRow?.value === 'string' ? modelRow.value : undefined
-    const modelOptions = (modelRow?.options ?? []).filter(o => PLAN_MODELS.has(o)).sort(byLevel)
+    const modelOptions = modelChoices(modelRow?.options ?? [])
+    const resolved = await aliasIds($)
+    const settings = (await $.settings.read().catch(() => ({}))) as { modelSettings?: object; availableModels?: unknown }
+    const allowed = Array.isArray(settings.availableModels) ? settings.availableModels.filter(v => typeof v === 'string') : []
+    const versions = otherVersions(
+      [
+        ...Object.keys(settings.modelSettings ?? {}),
+        ...(allowed as string[]),
+        ...Object.values(resolved),
+        ...Object.keys(m.byModel),
+        ...ses.recent.flatMap(r => r.models),
+      ],
+      modelOptions.map(o => choiceName(o, resolved[baseModel(o)])),
+      modelChoice && baseModel(modelChoice),
+    )
+    const checked = await lastCheck($)
+    const isAuto = await isAutoCheck($)
     const u = await read($, usage)
     const list = await read($, agents)
     const act: Activity = { ...EMPTY_ACTIVITY, ...(await read($, activity)) }
@@ -1098,12 +1213,46 @@ export const register: Register = on => {
                 {modelOptions.map(opt => (
                   <Button
                     key={`model:${opt}`}
-                    label={fullName(opt)}
+                    label={choiceName(opt, resolved[baseModel(opt)])}
                     variant={opt === modelChoice ? 'primary' : undefined}
                     dimColor={opt !== modelChoice}
                     onPress={() => void setModel($, opt)}
                   />
                 ))}
+              </Box>
+            </Box>,
+          ]
+        : []),
+      ...(versions.length > 0
+        ? [
+            <Box key="pick-version">
+              <Box width={LABEL} flexShrink={0}>
+                <Text dimColor>versions</Text>
+              </Box>
+              <Box flexWrap="wrap" columnGap={1}>
+                {versions.map(id => (
+                  <Button
+                    key={`version:${id}`}
+                    label={fullName(id)}
+                    variant={id === modelChoice ? 'primary' : undefined}
+                    dimColor={id !== modelChoice}
+                    onPress={() => void setVersion($, id)}
+                  />
+                ))}
+              </Box>
+            </Box>,
+          ]
+        : []),
+      ...(modelOptions.length > 0
+        ? [
+            <Box key="model-check">
+              <Box width={LABEL} flexShrink={0}>
+                <Text dimColor>models</Text>
+              </Box>
+              <Box flexWrap="wrap" columnGap={1}>
+                <Text dimColor>{checked ? `checked ${dur(Math.max(0, now - checked.at))} ago` : 'not checked yet'}</Text>
+                <Button key="models-refresh" label="refresh" onPress={() => void refreshAliases($, true)} />
+                <Button key="models-auto" label={`daily check: ${isAuto ? 'on' : 'off'}`} dimColor={!isAuto} onPress={() => void toggleAutoCheck($)} />
               </Box>
             </Box>,
           ]
