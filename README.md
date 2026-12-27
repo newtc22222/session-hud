@@ -15,6 +15,10 @@ A Claude Code mod: `/hud` opens a pane that shows, for the session you're in:
 
 Press a section's header to fold it; folded sections stay folded in later sessions, and Usage and Configuration show a one-line summary when folded. A toast warns when the 5-hour or weekly limit passes 80% and 90%, and when the context passes 85% (the Usage section then offers a **compact now** button).
 
+## Requirements
+
+A recent Claude Code with mod support. No Node.js or other runtime is needed. On Linux, opening artifact links needs `xdg-open`.
+
 ## Install
 
 At the prompt of a Claude Code terminal session:
